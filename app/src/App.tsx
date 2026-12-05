@@ -34,6 +34,7 @@ import {
 } from "./storage";
 import { APP_VERSION } from "./version";
 import { loadSettings, POSTURE_PRESETS, saveSettings, selectedPosturePreset } from "./settings";
+import { PostureGuide } from "./PostureGuide";
 
 type View = "start" | "live" | "results" | "settings" | "learning" | "history";
 const STATE_KO: Record<AppState, string> = {
@@ -61,6 +62,7 @@ export default function App() {
   const [modelReady, setModelReady] = useState(false);
   const [camStatus, setCamStatus] = useState("");
   const [tabNotice, setTabNotice] = useState("");
+  const [guideOpen, setGuideOpen] = useState(false);
   const modelPromise = useRef<Promise<unknown> | null>(null);
   const [person, setPerson] = useState<Person>(() => currentPerson());
   const [people, setPeople] = useState<Person[]>(() => listPeople());
@@ -191,6 +193,7 @@ export default function App() {
     stopCameraTracks();
     sessionActiveRef.current = true;
     setTabNotice("");
+    setGuideOpen(false);
     setError("");
     setDemo(false);
     demoRef.current = false;
@@ -224,6 +227,7 @@ export default function App() {
     stopCameraTracks();
     sessionActiveRef.current = true;
     setTabNotice("");
+    setGuideOpen(false);
     setError("");
     setDemo(true);
     demoRef.current = true;
@@ -495,8 +499,8 @@ export default function App() {
                 <button
                   type="button"
                   className="primary"
-                  onClick={() => setSnap(engine.beginCalibration(now()))}
-                  disabled={snap.state === "paused" || !snap.metrics?.valid}
+                  onClick={() => setGuideOpen(true)}
+                  disabled={snap.state === "paused" || guideOpen}
                 >
                   {snap.baseline ? "재등록" : "기준 등록"}
                 </button>
@@ -530,13 +534,25 @@ export default function App() {
                   랜드마크
                 </label>
               </div>
+              {guideOpen && (
+                <div style={{ marginTop: 12 }}>
+                  <PostureGuide
+                    canStart={snap.state !== "paused" && snap.metrics?.valid === true}
+                    onStart={() => {
+                      setGuideOpen(false);
+                      setSnap(engine.beginCalibration(now()));
+                    }}
+                    onCancel={() => setGuideOpen(false)}
+                  />
+                </div>
+              )}
               {(snap.state === "calibrating" || (snap.state === "paused" && !snap.baseline && snap.calibrationStableMs > 0)) && (
                 <div className="notice" style={{ marginTop: 12 }}>
                   <label>
                     기준 등록 진행 · 안정 인식 {(snap.calibrationStableMs / 1000).toFixed(1)} / {(snap.calibrationTargetMs / 1000).toFixed(1)}초
                     <progress aria-label="기준 등록 진행" max={snap.calibrationTargetMs} value={snap.calibrationStableMs} style={{ display: "block", width: "100%", marginTop: 6 }} />
                   </label>
-                  <small>짧은 흔들림에는 진행률을 유지합니다. 가려진 시간은 제외하고, 다른 자세가 계속될 때만 새 자세로 기준을 모읍니다.</small>
+                  <small>방금 맞춘 바른 자세를 그대로 유지해 주세요. 짧은 흔들림에는 진행률을 유지합니다. 가려진 시간은 제외하고, 다른 자세가 계속될 때만 새 자세로 기준을 모읍니다.</small>
                 </div>
               )}
             </div>
