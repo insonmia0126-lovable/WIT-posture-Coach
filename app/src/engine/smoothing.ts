@@ -27,7 +27,7 @@ export class MetricSmoother {
     this.samples = [...this.samples, metrics].slice(-3);
     const previous = this.previous;
     const alpha = 1 - Math.exp(-(t - this.lastT) / smoothingMs);
-    const numberValue = (key: "torsoDx" | "torsoDy" | "torsoScale") => previous[key] + alpha * (median(this.samples.map((sample) => sample[key])) - previous[key]);
+    const numberValue = (key: "torsoDx" | "torsoDy" | "torsoScale" | "pitch") => previous[key] + alpha * (median(this.samples.map((sample) => sample[key])) - previous[key]);
     const angleValue = (key: "headTiltDeg" | "shoulderTiltDeg") => {
       const change = median(this.samples.map((sample) => lineAngleDifference(sample[key], previous[key])));
       return lineAngleDifference(previous[key] + alpha * change, 0);
@@ -39,6 +39,10 @@ export class MetricSmoother {
       torsoDx: numberValue("torsoDx"),
       torsoDy: numberValue("torsoDy"),
       torsoScale: numberValue("torsoScale"),
+      // Pitch is NaN whenever an ear drops out; smooth it only while every sample has it.
+      pitch: this.samples.every((sample) => Number.isFinite(sample.pitch)) && Number.isFinite(previous.pitch)
+        ? numberValue("pitch")
+        : metrics.pitch,
     };
     this.lastT = t;
     return this.previous;

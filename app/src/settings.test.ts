@@ -23,6 +23,10 @@ describe("local posture tolerance", () => {
     expect(settings.torsoEnter).toBe(0.22);
     expect(settings.sustainMs).toBe(20000);
     expect(settings.repeatAlertMs).toBe(180000);
+    expect(settings.popupFirstMs).toBe(30000);
+    expect(settings.popupRepeatMs).toBe(30000);
+    expect(settings.notifyFirstMs).toBe(60000);
+    expect(settings.notifyRepeatMs).toBe(180000);
   });
 
   it.each(POSTURE_PRESETS)("restores $id tolerance, keeping session timers at their defaults", (preset) => {

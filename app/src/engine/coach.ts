@@ -18,6 +18,8 @@ function abs(n: number) {
   return Math.abs(n);
 }
 
+const LOOK_DOWN_MESSAGE = "고개를 숙여 화면 밖(문서·휴대폰 등)을 보는 중이라 알림 시간을 멈췄습니다.";
+
 export class CoachEngine {
   settings: CoachSettings;
   state: AppState = "ready";
@@ -27,6 +29,16 @@ export class CoachEngine {
   message = "웹캠을 시작한 뒤 기준 자세를 등록하세요.";
   changeKind: ChangeKind | null = null;
   coachingCount = 0;
+  /** 팝업 알림: 세션 누적 횟수, 이번 이탈 구간의 차수, 고개 숙임을 뺀 이탈 지속 시간. */
+  popupCount = 0;
+  popupIndex = 0;
+  notifyCount = 0;
+  notifyIndex = 0;
+  private outHeldMs = 0;
+  /** 고개만 숙인 상태로 판단되는지 (히스테리시스 유지용). */
+  private lookingDown = false;
+  /** 이번 프레임에서 고개 숙임 때문에 알림 시간을 멈췄는지. */
+  private lookDownHold = false;
   recoveryCount = 0;
   recoveryTimes: number[] = [];
   pendingCoachT: number | null = null;
@@ -75,6 +87,11 @@ export class CoachEngine {
     this.resetCalibration();
     this.smoother.reset();
     this.coachingCount = 0;
+    this.popupCount = 0;
+    this.notifyCount = 0;
+    this.lookingDown = false;
+    this.lookDownHold = false;
+    this.resetPopup();
     this.recoveryCount = 0;
     this.recoveryTimes = [];
     this.pendingCoachT = null;
@@ -105,6 +122,9 @@ export class CoachEngine {
     this.sustainStart = null;
     this.recoveryStart = null;
     this.pendingCoachT = null;
+    this.lookingDown = false;
+    this.lookDownHold = false;
+    this.resetPopup();
     this.message = `${cameraPositionLabel(this.settings.cameraPosition)} 기준을 기록하는 중입니다. 평소 업무 화면을 편하게 바라봐 주세요.`;
     this.pushEvent(t);
     return this.snapshot(t);
@@ -130,6 +150,9 @@ export class CoachEngine {
     this.pausedAt = null;
     this.pauseReason = null;
     this.prePause = "ready";
+    this.lookingDown = false;
+    this.lookDownHold = false;
+    this.resetPopup();
     this.message = "카메라 위치가 변경되었습니다. 새 위치에서 기준을 다시 등록하세요.";
     this.pushEvent(t);
     return this.snapshot(t);
@@ -148,6 +171,9 @@ export class CoachEngine {
     this.calibrationChange = null;
     this.calibrationSmoother.reset();
     this.smoother.reset();
+    this.lookingDown = false;
+    this.lookDownHold = false;
+    this.resetPopup();
     this.message = reason === "hidden"
       ? "다른 탭이나 최소화 상태여서 측정을 쉬고 있습니다. 이 시간은 측정·기준 등록·알림 시간에서 제외됩니다."
       : "일시정지되었습니다. 측정 재개를 누르면 이어서 측정합니다. 중지된 시간은 기록에서 제외됩니다.";
@@ -177,7 +203,9 @@ export class CoachEngine {
   feed(sample: PoseSample, inferMs = 0): CoachSnapshot {
     const t = sample.t;
     const gap = t - this.lastT;
-    const maxGap = Math.max(500, this.settings.inferEveryMs * 3, inferMs * 2);
+    // While the user works in another window, Chrome slows page timers to about one run per second.
+    // Those frames are still a continuous measurement; only longer freezes are excluded.
+    const maxGap = Math.max(1500, this.settings.inferEveryMs * 3, inferMs * 2);
     const continuous = gap >= 0 && gap <= maxGap;
     const dt = continuous ? gap : 0;
     this.lastT = t;
@@ -281,6 +309,8 @@ export class CoachEngine {
     this.lastDeltas = d;
     const out = this.isOut(d, "enter");
     const stillOut = this.isOut(d, "exit");
+    const lookingDown = this.updateLookingDown(d);
+    this.lookDownHold = false;
 
     if (this.state === "unavailable") {
       this.state = stillOut ? "change_detected" : "in_range";
@@ -291,6 +321,12 @@ export class CoachEngine {
     }
 
     if (this.state === "in_range") {
+      if (out && lookingDown) {
+        // Reading a document or phone: not a posture to coach, and not time in range either.
+        this.lookDownHold = true;
+        this.message = LOOK_DOWN_MESSAGE;
+        return this.snapshot(t);
+      }
       this.inRangeMs += dt;
       if (out) {
         const kind = this.primaryKind(d);
@@ -306,14 +342,23 @@ export class CoachEngine {
     if (this.state === "change_detected") {
       if (!stillOut) {
         this.state = "in_range";
+        this.resetPopup();
         this.sustainStart = null;
         this.message = "기준 범위입니다.";
         this.pushEvent(t);
         this.inRangeMs += dt;
         return this.snapshot(t);
       }
+      if (lookingDown) {
+        // Pause the sustain timer instead of resetting it: shifting the start keeps the held time.
+        this.sustainStart = (this.sustainStart ?? t) + dt;
+        this.lookDownHold = true;
+        this.message = LOOK_DOWN_MESSAGE;
+        return this.snapshot(t);
+      }
       this.changeKind = this.primaryKind(d);
       const held = t - (this.sustainStart ?? t);
+      this.holdOut(dt);
       if (held >= this.settings.sustainMs && t - this.lastCoachT >= this.settings.repeatAlertMs) {
         this.fireCoach(t);
       } else {
@@ -332,7 +377,15 @@ export class CoachEngine {
         }
       } else {
         this.recoveryStart = null;
+        if (lookingDown) {
+          // Same pause for the repeat interval between in-page alerts (the popup timer does not advance either).
+          this.lastCoachT += dt;
+          this.lookDownHold = true;
+          this.message = LOOK_DOWN_MESSAGE;
+          return this.snapshot(t);
+        }
         this.changeKind = this.primaryKind(d);
+        this.holdOut(dt);
         if (t - this.lastCoachT >= this.settings.repeatAlertMs) {
           this.fireCoach(t);
         } else {
@@ -358,6 +411,11 @@ export class CoachEngine {
       baseline: this.baseline,
       deltas: this.lastDeltas,
       coachingCount: this.coachingCount,
+      popupCount: this.popupCount,
+      popupIndex: this.popupIndex,
+      notifyCount: this.notifyCount,
+      notifyIndex: this.notifyIndex,
+      lookingDown: this.lookDownHold && this.state !== "paused" && this.state !== "unavailable",
       recoveryCount: this.recoveryCount,
       meanRecoveryMs: mean,
       message: this.message,
@@ -380,6 +438,44 @@ export class CoachEngine {
     const sh = band === "enter" ? s.shoulderEnterDeg : s.shoulderExitDeg;
     const to = band === "enter" ? s.torsoEnter : s.torsoExit;
     return abs(d.head) >= h || abs(d.shoulder) >= sh || d.torso >= to;
+  }
+
+  /**
+   * 고개만 숙인 상태: 기준보다 눈이 귀 아래로 충분히 내려갔고, 어깨(정면이면 고개 좌우 기울기도)는
+   * 기준 범위 안. 문서·휴대폰을 보는 동작으로 보고 알림 시간을 멈춘다. 귀가 안 보이면 판단하지 않는다.
+   */
+  private updateLookingDown(d: { head: number; shoulder: number; pitch: number }): boolean {
+    const s = this.settings;
+    const threshold = this.lookingDown ? s.lookDownEnter * 0.7 : s.lookDownEnter;
+    const headDown = Number.isFinite(d.pitch) && d.pitch >= threshold;
+    const bodySteady = abs(d.shoulder) < s.shoulderExitDeg
+      && (s.cameraPosition !== "front" || abs(d.head) < s.headExitDeg);
+    this.lookingDown = headDown && bodySteady;
+    return this.lookingDown;
+  }
+
+  /**
+   * 같은 이탈 시간으로 두 알림을 따로 센다. 페이지 안의 기존 교정 안내(sustainMs·repeatAlertMs)와도 별개다.
+   * - 팝업 A (페이지 안): popupFirstMs 후 1차, 이후 popupRepeatMs마다
+   * - 팝업 B (다른 창에서 작업 중일 때 운영체제 알림): notifyFirstMs 후 1차, 이후 notifyRepeatMs마다
+   */
+  private holdOut(dt: number) {
+    this.outHeldMs += dt;
+    const due = (first: number, repeat: number, index: number) => first + index * Math.max(1000, repeat);
+    if (this.outHeldMs >= due(this.settings.popupFirstMs, this.settings.popupRepeatMs, this.popupIndex)) {
+      this.popupIndex += 1;
+      this.popupCount += 1;
+    }
+    if (this.outHeldMs >= due(this.settings.notifyFirstMs, this.settings.notifyRepeatMs, this.notifyIndex)) {
+      this.notifyIndex += 1;
+      this.notifyCount += 1;
+    }
+  }
+
+  private resetPopup() {
+    this.outHeldMs = 0;
+    this.popupIndex = 0;
+    this.notifyIndex = 0;
   }
 
   private primaryKind(d: { head: number; shoulder: number; torso: number }): ChangeKind {
@@ -418,11 +514,15 @@ export class CoachEngine {
     this.recoveryStart = null;
     this.sustainStart = null;
     this.state = "in_range";
+    this.resetPopup();
     this.message = "기준 자세에 가까워졌습니다.";
     this.pushEvent(t);
   }
 
   private markUnavailable(t: number, dt: number, reason: string) {
+    this.lookingDown = false;
+    this.lookDownHold = false;
+    this.resetPopup();
     this.lastCalibrationT = null;
     this.calibrationChange = null;
     this.calibrationSmoother.reset();

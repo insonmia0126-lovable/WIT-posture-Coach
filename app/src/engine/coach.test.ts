@@ -9,10 +9,14 @@ const S: CoachSettings = {
   sustainMs: 10000,
   recoveryMs: 3000,
   repeatAlertMs: 30000,
+  popupFirstMs: 15000,
+  popupRepeatMs: 20000,
+  notifyFirstMs: 25000,
+  notifyRepeatMs: 40000,
 };
 import { LM } from "./metrics";
 
-function pose(t: number, opts?: { headDeg?: number; shoulderDeg?: number; torsoOffset?: number; vis?: number; extra?: boolean }): {
+function pose(t: number, opts?: { headDeg?: number; shoulderDeg?: number; torsoOffset?: number; lookDown?: number; earVis?: number; vis?: number; extra?: boolean }): {
   t: number;
   points: Point[];
   poseCount: number;
@@ -34,8 +38,16 @@ function pose(t: number, opts?: { headDeg?: number; shoulderDeg?: number; torsoO
     pts[LM.LEFT_SHOULDER] = { x: 0.5 - Math.cos(shoulder) * 0.15, y: 0.5 - Math.sin(shoulder) * 0.15, visibility: vis };
     pts[LM.RIGHT_SHOULDER] = { x: 0.5 + Math.cos(shoulder) * 0.15, y: 0.5 + Math.sin(shoulder) * 0.15, visibility: vis };
   }
-  for (const index of [LM.NOSE, LM.LEFT_EYE, LM.RIGHT_EYE]) {
+  // Ears sit just below eye level and move with the head when the whole upper body shifts.
+  const earVis = opts?.earVis ?? vis;
+  pts[LM.LEFT_EAR] = { x: 0.38, y: 0.31, visibility: earVis };
+  pts[LM.RIGHT_EAR] = { x: 0.62, y: 0.31, visibility: earVis };
+  for (const index of [LM.NOSE, LM.LEFT_EYE, LM.RIGHT_EYE, LM.LEFT_EAR, LM.RIGHT_EAR]) {
     pts[index].y += (opts?.torsoOffset ?? 0) * 0.3;
+  }
+  // Looking down: eyes and nose drop below the ears, measured in eye widths (0.12).
+  for (const index of [LM.NOSE, LM.LEFT_EYE, LM.RIGHT_EYE]) {
+    pts[index].y += (opts?.lookDown ?? 0) * 0.12;
   }
   return { t, points: pts, poseCount: opts?.extra ? 2 : 1 };
 }
@@ -169,5 +181,112 @@ describe("CoachEngine", () => {
     hold(eng, t + 100, 8000, (x) => pose(x, { headDeg: 20 }));
     expect(eng.coachingCount).toBe(0);
     expect(eng.state).toBe("paused");
+  });
+
+  function calibrated() {
+    const eng = new CoachEngine(S);
+    eng.startSession(0);
+    eng.beginCalibration(0);
+    const { t } = hold(eng, 0, 5000, (x) => pose(x));
+    return { eng, t };
+  }
+
+  it("does not alert while only the head is lowered to look away from the screen", () => {
+    const { eng, t } = calibrated();
+    const { snap } = hold(eng, t + 100, S.sustainMs * 3, (x) => pose(x, { lookDown: 0.7 }));
+    expect(snap.deltas!.torso).toBeGreaterThanOrEqual(S.torsoEnter);
+    expect(snap.lookingDown).toBe(true);
+    expect(eng.coachingCount).toBe(0);
+  });
+
+  it("keeps the look-down exception off when the ears are not visible", () => {
+    const eng = new CoachEngine(S);
+    eng.startSession(0);
+    eng.beginCalibration(0);
+    let { t } = hold(eng, 0, 5000, (x) => pose(x, { earVis: 0.1 }));
+    ({ t } = hold(eng, t + 100, S.sustainMs + 1000, (x) => pose(x, { lookDown: 0.7, earVis: 0.1 })));
+    expect(eng.coachingCount).toBe(1);
+  });
+
+  it("still alerts when the head is lowered together with a shoulder tilt", () => {
+    const { eng, t } = calibrated();
+    hold(eng, t + 100, S.sustainMs + 1000, (x) => pose(x, { lookDown: 0.7, shoulderDeg: 20 }));
+    expect(eng.coachingCount).toBe(1);
+  });
+
+  it("pauses the sustain timer while looking down instead of resetting it", () => {
+    const { eng, t: t0 } = calibrated();
+    let { t } = hold(eng, t0 + 100, 6000, (x) => pose(x, { headDeg: 20 }));
+    ({ t } = hold(eng, t + 100, 20000, (x) => pose(x, { lookDown: 0.7 })));
+    expect(eng.coachingCount).toBe(0);
+    ({ t } = hold(eng, t + 100, 3000, (x) => pose(x, { headDeg: 20 })));
+    expect(eng.coachingCount).toBe(0);
+    hold(eng, t + 100, 1500, (x) => pose(x, { headDeg: 20 }));
+    expect(eng.coachingCount).toBe(1);
+  });
+
+  it("keeps the in-page alert at sustainMs and adds popups at popupFirstMs, then every popupRepeatMs", () => {
+    const { eng, t: t0 } = calibrated();
+    const tilt = (x: number) => pose(x, { headDeg: 20 });
+    let { t, snap } = hold(eng, t0 + 100, 10500, tilt);
+    expect(snap.coachingCount).toBe(1);
+    expect(snap.popupCount).toBe(0);
+    ({ t, snap } = hold(eng, t + 100, 6000, tilt));
+    expect(snap.popupCount).toBe(1);
+    expect(snap.popupIndex).toBe(1);
+    ({ t, snap } = hold(eng, t + 100, 17000, tilt));
+    expect(snap.popupIndex).toBe(1);
+    ({ snap } = hold(eng, t + 100, 3000, tilt));
+    expect(snap.popupIndex).toBe(2);
+    expect(snap.popupCount).toBe(2);
+  });
+
+  it("starts again from the 1st popup after returning to the baseline", () => {
+    const { eng, t: t0 } = calibrated();
+    const tilt = (x: number) => pose(x, { headDeg: 20 });
+    let { t, snap } = hold(eng, t0 + 100, 16500, tilt);
+    expect(snap.popupIndex).toBe(1);
+    ({ t, snap } = hold(eng, t + 100, S.recoveryMs + 500, (x) => pose(x)));
+    expect(snap.state).toBe("in_range");
+    expect(snap.popupIndex).toBe(0);
+    ({ snap } = hold(eng, t + 100, 16500, tilt));
+    expect(snap.popupIndex).toBe(1);
+    expect(snap.popupCount).toBe(2);
+  });
+
+  it("does not advance the popup timer while looking down", () => {
+    const { eng, t: t0 } = calibrated();
+    const tilt = (x: number) => pose(x, { headDeg: 20 });
+    let { t } = hold(eng, t0 + 100, 12000, tilt);
+    ({ t } = hold(eng, t + 100, 30000, (x) => pose(x, { lookDown: 0.7 })));
+    expect(eng.popupCount).toBe(0);
+    ({ t } = hold(eng, t + 100, 2000, tilt));
+    expect(eng.popupCount).toBe(0);
+    hold(eng, t + 100, 2500, tilt);
+    expect(eng.popupCount).toBe(1);
+  });
+
+  it("counts the other-window notification on its own timer (notifyFirstMs, then notifyRepeatMs)", () => {
+    const { eng, t: t0 } = calibrated();
+    const tilt = (x: number) => pose(x, { headDeg: 20 });
+    let { t, snap } = hold(eng, t0 + 100, 24000, tilt);
+    expect(snap.popupIndex).toBe(1);
+    expect(snap.notifyCount).toBe(0);
+    ({ t, snap } = hold(eng, t + 100, 2000, tilt));
+    expect(snap.notifyIndex).toBe(1);
+    ({ t, snap } = hold(eng, t + 100, 37000, tilt));
+    expect(snap.notifyIndex).toBe(1);
+    ({ t, snap } = hold(eng, t + 100, 3000, tilt));
+    expect(snap.notifyIndex).toBe(2);
+    expect(snap.notifyCount).toBe(2);
+    ({ snap } = hold(eng, t + 100, S.recoveryMs + 500, (x) => pose(x)));
+    expect(snap.notifyIndex).toBe(0);
+  });
+
+  it("keeps counting when a background window slows the measurement loop to about one frame per second", () => {
+    const { eng, t: t0 } = calibrated();
+    const { snap } = hold(eng, t0 + 1000, S.notifyFirstMs + 5000, (x) => pose(x, { headDeg: 20 }), 1000);
+    expect(snap.coachingCount).toBeGreaterThanOrEqual(1);
+    expect(snap.notifyIndex).toBe(1);
   });
 });
