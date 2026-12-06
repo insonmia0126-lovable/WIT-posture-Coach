@@ -192,3 +192,40 @@ label.field {
   .metrics-list { grid-template-columns: 1fr; }
   .result-table td:nth-child(3) { display: none; }
 }
+
+/* 바른 자세 등록 가이드 */
+.posture-guide h3 { margin: 0.1rem 0 0.4rem; }
+.posture-guide-body { display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 1rem; align-items: start; }
+.posture-figure { width: 100%; height: auto; background: var(--ivory); border-radius: 12px; }
+.posture-guide-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.45rem; }
+.posture-guide-list label { display: flex; gap: 0.55rem; align-items: flex-start; cursor: pointer; }
+.posture-guide-list input { margin-top: 0.25rem; }
+.posture-guide-list strong { display: block; }
+.posture-guide-list small { color: var(--muted); }
+.posture-guide-note { font-size: 0.8rem; margin: 0.7rem 0 0; }
+@media (max-width: 640px) {
+  .posture-guide-body { grid-template-columns: 1fr; }
+  .posture-figure { max-width: 240px; }
+}
+
+/* 교정 안내 팝업 */
+.coach-alert-backdrop {
+  position: fixed; inset: 0; z-index: 50;
+  display: grid; place-items: center; padding: 16px;
+  background: rgb(23 35 63 / 45%);
+}
+.coach-alert {
+  width: min(440px, 100%);
+  background: var(--paper);
+  border: 2px solid var(--orange);
+  border-radius: 18px;
+  padding: 1.3rem 1.4rem;
+  box-shadow: 0 20px 50px rgb(23 35 63 / 30%);
+}
+.coach-alert .kicker { color: var(--orange); font-weight: 700; }
+.coach-alert h2 { margin: 0.2rem 0 0.6rem; font-size: 1.2rem; }
+.coach-alert p { margin: 0 0 0.6rem; }
+.notify-hint { margin-bottom: 12px; background: var(--orange-bg); }
+.notify-hint button { margin-left: 0.4rem; }
+.notify-ok { margin-bottom: 12px; }
+.notify-ok button { margin-left: 0.4rem; }

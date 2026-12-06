@@ -98,6 +98,8 @@ export function computeMetrics(points: Point[], minVis: number, cameraPosition: 
       shoulderTiltDeg: lineTiltDeg(ls, rs),
       torsoDx: ear.x - shoulder.x,
       torsoDy: ear.y - shoulder.y,
+      // ×1.5 keeps the oblique scale close to the front one (eyes sit ~1.5 eye-widths in front of the ears).
+      pitch: (1.5 * (eye.y - ear.y)) / dist(eye, ear),
       valid: true,
       reason: "",
     };
@@ -111,9 +113,28 @@ export function computeMetrics(points: Point[], minVis: number, cameraPosition: 
     shoulderTiltDeg: lineTiltDeg(ls, rs),
     torsoDx: (face.x - sh.x) / width,
     torsoDy: (nose.y - sh.y) / width,
+    pitch: frontPitch(points, face, dist(le, re), minVis),
     valid: true,
     reason: "",
   };
+}
+
+/**
+ * Looking down rotates the eyes below the ears (the ears sit behind the eyes).
+ * Returns how far the eye midpoint is below the ear midpoint, in eye widths.
+ * Ears are optional in the front view, so an unseen ear gives NaN (look-down check off).
+ */
+function frontPitch(points: Point[], face: Point, eyeWidth: number, minVis: number): number {
+  const le = points[LM.LEFT_EAR];
+  const re = points[LM.RIGHT_EAR];
+  const seen = (p: Point | undefined) => !!p && Number.isFinite(p.x) && Number.isFinite(p.y) && p.visibility >= minVis;
+  if (!seen(le) || !seen(re) || eyeWidth < 0.01) return Number.NaN;
+  return (face.y - midpoint(le, re).y) / eyeWidth;
+}
+
+function finiteMedian(values: number[]): number {
+  const finite = values.filter(Number.isFinite);
+  return finite.length === 0 ? Number.NaN : median(finite);
 }
 
 export function deltas(m: Metrics, b: Baseline) {
@@ -122,6 +143,8 @@ export function deltas(m: Metrics, b: Baseline) {
     head: wrapLineTilt(m.headTiltDeg - b.headTiltDeg),
     shoulder: wrapLineTilt(m.shoulderTiltDeg - b.shoulderTiltDeg),
     torso: Math.hypot(m.torsoDx - b.torsoDx, m.torsoDy - b.torsoDy) / b.torsoScale,
+    // Positive = head lowered compared with the baseline. NaN when ears were not seen.
+    pitch: m.pitch - b.pitch,
   };
 }
 
@@ -136,6 +159,7 @@ export function baselineFromFrames(frames: Metrics[]): Baseline | null {
     shoulderTiltDeg: median(ok.map((f) => f.shoulderTiltDeg)),
     torsoDx: median(ok.map((f) => f.torsoDx)),
     torsoDy: median(ok.map((f) => f.torsoDy)),
+    pitch: finiteMedian(ok.map((f) => f.pitch)),
   };
 }
 
@@ -147,6 +171,7 @@ function invalid(reason: string, cameraPosition: CameraPosition): Metrics {
     shoulderTiltDeg: 0,
     torsoDx: 0,
     torsoDy: 0,
+    pitch: Number.NaN,
     valid: false,
     reason,
   };

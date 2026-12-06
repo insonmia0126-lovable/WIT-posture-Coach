@@ -11,7 +11,7 @@ import {
 } from "./engine/types";
 import { drawOverlay } from "./overlay";
 import { CAMERA_POSITIONS, cameraPositionGuide, cameraPositionLabel, isCameraPosition } from "./engine/cameraPosition";
-import { createPoseLandmarker, detectPose } from "./pose/landmarker";
+import { createPoseLandmarker, detectPose, grabTrackFrame } from "./pose/landmarker";
 import { personalCoachLines } from "./coachGuide";
 import {
   deleteLearning,
@@ -34,6 +34,11 @@ import {
 } from "./storage";
 import { APP_VERSION } from "./version";
 import { loadSettings, POSTURE_PRESETS, saveSettings, selectedPosturePreset } from "./settings";
+import { PostureGuide } from "./PostureGuide";
+import { CoachAlert } from "./CoachAlert";
+import { startTicker } from "./ticker";
+import { NotifyHint } from "./NotifyHint";
+import { closeCoachNotification, notifyCoach, requestCoachNotificationPermission } from "./coachNotify";
 
 type View = "start" | "live" | "results" | "settings" | "learning" | "history";
 const STATE_KO: Record<AppState, string> = {
@@ -61,6 +66,10 @@ export default function App() {
   const [modelReady, setModelReady] = useState(false);
   const [camStatus, setCamStatus] = useState("");
   const [tabNotice, setTabNotice] = useState("");
+  const [guideOpen, setGuideOpen] = useState(false);
+  // The popup is derived from the engine: open while coaching, until the user closes this alert.
+  const [dismissedAlert, setDismissedAlert] = useState(0);
+  const notifiedAlert = useRef(0);
   const modelPromise = useRef<Promise<unknown> | null>(null);
   const [person, setPerson] = useState<Person>(() => currentPerson());
   const [people, setPeople] = useState<Person[]>(() => listPeople());
@@ -76,7 +85,7 @@ export default function App() {
   const lastInfer = useRef(0);
   const fpsWindow = useRef<number[]>([]);
   const loopRef = useRef(0);
-  const loopTimer = useRef(0);
+  const loopTimer = useRef<(() => void) | null>(null);
   const t0 = useRef(performance.now());
   const demoT0 = useRef(0);
   const landmarksRef = useRef(true);
@@ -102,6 +111,19 @@ export default function App() {
   useEffect(() => {
     void ensureModel().catch(() => {});
   }, []);
+
+  useEffect(() => {
+    // Popup B: OS notification, only shown while the user works in another window. Restarts at 0 each session.
+    if (snap.notifyCount > notifiedAlert.current) {
+      notifyCoach(snap.notifyIndex, snap.changeKind, engine.settings.notifyRepeatMs);
+    }
+    notifiedAlert.current = snap.notifyCount;
+  }, [engine, snap.notifyCount, snap.notifyIndex, snap.changeKind]);
+
+  useEffect(() => {
+    // Back to the baseline (or session over): the OS notification is no longer true.
+    if (snap.notifyIndex === 0) closeCoachNotification();
+  }, [snap.notifyIndex]);
 
   useEffect(() => {
     const onVis = () => {
@@ -191,6 +213,8 @@ export default function App() {
     stopCameraTracks();
     sessionActiveRef.current = true;
     setTabNotice("");
+    setGuideOpen(false);
+    setDismissedAlert(0);
     setError("");
     setDemo(false);
     demoRef.current = false;
@@ -224,6 +248,8 @@ export default function App() {
     stopCameraTracks();
     sessionActiveRef.current = true;
     setTabNotice("");
+    setGuideOpen(false);
+    setDismissedAlert(0);
     setError("");
     setDemo(true);
     demoRef.current = true;
@@ -249,8 +275,8 @@ export default function App() {
 
   function stopLoop() {
     cancelAnimationFrame(loopRef.current);
-    window.clearInterval(loopTimer.current);
-    loopTimer.current = 0;
+    loopTimer.current?.();
+    loopTimer.current = null;
   }
 
   function startLoop(isDemo: boolean) {
@@ -276,7 +302,24 @@ export default function App() {
         if (document.hidden && engine.settings.pauseWhenHidden && engine.state !== "paused") {
           setSnap(engine.pause(t, "hidden"));
         }
-        if (engine.state !== "paused" && !inferLock.current && t - lastInfer.current >= engine.settings.inferEveryMs) {
+        const hiddenGrab = !isDemo && document.hidden && landmarkerRef.current && streamRef.current
+          ? grabTrackFrame(streamRef.current) : null;
+        if (engine.state !== "paused" && !inferLock.current && t - lastInfer.current >= engine.settings.inferEveryMs && hiddenGrab) {
+          // Background tab: the <video> stops updating, so measure from the camera track directly.
+          inferLock.current = true;
+          lastInfer.current = t;
+          const lm = landmarkerRef.current!;
+          void hiddenGrab.then((bitmap) => {
+            try {
+              if (landmarkerRef.current !== lm || engine.state === "paused") return;
+              const frame = detectPose(lm, bitmap, performance.now());
+              lastPoints = frame.points;
+              setSnap(engine.feed({ t: now(), points: frame.points, poseCount: frame.poseCount }, frame.inferMs));
+            } finally {
+              bitmap.close();
+            }
+          }).catch(() => {}).finally(() => { inferLock.current = false; });
+        } else if (engine.state !== "paused" && !inferLock.current && t - lastInfer.current >= engine.settings.inferEveryMs) {
           inferLock.current = true;
           lastInfer.current = t;
           try {
@@ -323,7 +366,8 @@ export default function App() {
       overlay();
     };
     // Preserve the upstream timer loop; animation frames stop in hidden tabs.
-    loopTimer.current = window.setInterval(tick, Math.max(200, engine.settings.inferEveryMs));
+    // A worker-driven ticker keeps this rate while the user works in another window.
+    loopTimer.current = startTicker(tick, Math.max(200, engine.settings.inferEveryMs));
     loopRef.current = requestAnimationFrame(draw);
   }
 
@@ -401,9 +445,20 @@ export default function App() {
 
   const ratio =
     snap.validMs > 0 ? `${((snap.inRangeMs / snap.validMs) * 100).toFixed(0)}%` : "—";
+  // Open from the popup timer until the user closes it or the posture returns to the baseline.
+  const alertOpen = (snap.state === "change_detected" || snap.state === "coaching") && snap.popupIndex > 0
+    && snap.popupCount > dismissedAlert;
 
   return (
     <div className="wrap">
+      {alertOpen && (
+        <CoachAlert
+          index={snap.popupIndex}
+          kind={snap.changeKind}
+          repeatMs={engine.settings.popupRepeatMs}
+          onClose={() => setDismissedAlert(snap.popupCount)}
+        />
+      )}
       {view === "start" && (
         <StartScreen
           error={error}
@@ -474,6 +529,7 @@ export default function App() {
               ? "탭을 바꾸거나 최소화하면 측정을 쉬고, 돌아오면 자동 재개합니다. 계속 측정하려면 이 화면을 다른 작업 창 옆에 띄워 두세요."
               : "탭을 바꾸거나 최소화하면 측정을 쉽니다. 돌아온 뒤 측정 재개를 눌러 주세요.")}
           </div>
+          <NotifyHint />
           <CameraPositionPicker
             position={settings.cameraPosition}
             onChange={(cameraPosition) => changeSettings({ ...settings, cameraPosition })}
@@ -495,8 +551,8 @@ export default function App() {
                 <button
                   type="button"
                   className="primary"
-                  onClick={() => setSnap(engine.beginCalibration(now()))}
-                  disabled={snap.state === "paused" || !snap.metrics?.valid}
+                  onClick={() => setGuideOpen(true)}
+                  disabled={snap.state === "paused" || guideOpen}
                 >
                   {snap.baseline ? "재등록" : "기준 등록"}
                 </button>
@@ -530,13 +586,26 @@ export default function App() {
                   랜드마크
                 </label>
               </div>
+              {guideOpen && (
+                <div style={{ marginTop: 12 }}>
+                  <PostureGuide
+                    canStart={snap.state !== "paused" && snap.metrics?.valid === true}
+                    onStart={() => {
+                      requestCoachNotificationPermission();
+                      setGuideOpen(false);
+                      setSnap(engine.beginCalibration(now()));
+                    }}
+                    onCancel={() => setGuideOpen(false)}
+                  />
+                </div>
+              )}
               {(snap.state === "calibrating" || (snap.state === "paused" && !snap.baseline && snap.calibrationStableMs > 0)) && (
                 <div className="notice" style={{ marginTop: 12 }}>
                   <label>
                     기준 등록 진행 · 안정 인식 {(snap.calibrationStableMs / 1000).toFixed(1)} / {(snap.calibrationTargetMs / 1000).toFixed(1)}초
                     <progress aria-label="기준 등록 진행" max={snap.calibrationTargetMs} value={snap.calibrationStableMs} style={{ display: "block", width: "100%", marginTop: 6 }} />
                   </label>
-                  <small>짧은 흔들림에는 진행률을 유지합니다. 가려진 시간은 제외하고, 다른 자세가 계속될 때만 새 자세로 기준을 모읍니다.</small>
+                  <small>방금 맞춘 바른 자세를 그대로 유지해 주세요. 짧은 흔들림에는 진행률을 유지합니다. 가려진 시간은 제외하고, 다른 자세가 계속될 때만 새 자세로 기준을 모읍니다.</small>
                 </div>
               )}
             </div>
@@ -584,6 +653,8 @@ export default function App() {
                 <span>측정 {(snap.sessionMs / 1000).toFixed(0)}초</span>
                 <span>일시정지 {(snap.pausedMs / 1000).toFixed(0)}초 제외</span>
                 <span>안내 {snap.coachingCount}회</span>
+                <span>팝업 {snap.popupCount}회</span>
+                <span>다른 창 알림 {snap.notifyCount}회</span>
                 <span>복귀 {snap.recoveryCount}회</span>
               </div>
               {devOpen && (
@@ -887,6 +958,22 @@ function SettingsPanel({
       <label className="field">
         반복 안내 간격(ms){" "}
         <input type="number" value={settings.repeatAlertMs} onChange={(e) => set("repeatAlertMs", +e.target.value)} />
+      </label>
+      <label className="field">
+        페이지 팝업 첫 알림(ms){" "}
+        <input type="number" value={settings.popupFirstMs} onChange={(e) => set("popupFirstMs", +e.target.value)} />
+      </label>
+      <label className="field">
+        페이지 팝업 반복 간격(ms){" "}
+        <input type="number" value={settings.popupRepeatMs} onChange={(e) => set("popupRepeatMs", +e.target.value)} />
+      </label>
+      <label className="field">
+        다른 창 알림 첫 알림(ms){" "}
+        <input type="number" value={settings.notifyFirstMs} onChange={(e) => set("notifyFirstMs", +e.target.value)} />
+      </label>
+      <label className="field">
+        다른 창 알림 반복 간격(ms){" "}
+        <input type="number" value={settings.notifyRepeatMs} onChange={(e) => set("notifyRepeatMs", +e.target.value)} />
       </label>
       <label className="field">
         복귀 확인(ms) <input type="number" value={settings.recoveryMs} onChange={(e) => set("recoveryMs", +e.target.value)} />
